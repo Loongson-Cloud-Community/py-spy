@@ -1,0 +1,115 @@
+diff --git a/src/python_bindings/mod.rs b/src/python_bindings/mod.rs
+index 772e4de..0b419e4 100644
+--- a/src/python_bindings/mod.rs
++++ b/src/python_bindings/mod.rs
+@@ -190,6 +190,23 @@ pub mod pyruntime {
+         }
+     }
+ 
++    #[cfg(all(target_os = "linux", target_arch = "loongarch64"))]
++    pub fn get_tstate_current_offset(version: &Version) -> Option<usize> {
++        match version {
++            Version {
++                major: 3,
++                minor: 9..=10,
++                ..
++            } => Some(568),
++            Version {
++                major: 3,
++                minor: 11,
++                ..
++            } => Some(576),
++            _ => None,
++        }
++    }
++
+     #[cfg(all(
+         target_os = "linux",
+         any(
+diff --git a/src/python_spy.rs b/src/python_spy.rs
+index bbd7960..bf6814e 100644
+--- a/src/python_spy.rs
++++ b/src/python_spy.rs
+@@ -540,10 +540,13 @@ impl PythonSpy {
+ 
+     fn _get_python_thread_name(&mut self, python_thread_id: u64) -> Option<String> {
+         match self.python_thread_names.get(&python_thread_id) {
+-            Some(thread_name) => Some(thread_name.clone()),
+-            None => {
++            Some(thread_name) if !thread_name.is_empty() => Some(thread_name.clone()),
++            _ => {
+                 self.python_thread_names = thread_name_lookup(self).unwrap_or_default();
+-                self.python_thread_names.get(&python_thread_id).cloned()
++                self.python_thread_names
++                    .get(&python_thread_id)
++                    .filter(|name| !name.is_empty())
++                    .cloned()
+             }
+         }
+     }
+diff --git a/src/speedscope.rs b/src/speedscope.rs
+index 112c705..c7de75f 100644
+--- a/src/speedscope.rs
++++ b/src/speedscope.rs
+@@ -233,22 +233,45 @@ impl Stats {
+ 
+         self.samples.entry(key).or_default().push(frame_indices);
+         let subprocesses = self.config.subprocesses;
+-        self.thread_name_map.entry(key).or_insert_with(|| {
+-            let thread_name = stack
+-                .thread_name
+-                .as_ref()
+-                .map_or_else(|| "".to_string(), |x| x.clone());
+-            if subprocesses {
+-                format!(
+-                    "Process {} Thread {} \"{}\"",
+-                    stack.pid,
+-                    stack.format_threadid(),
+-                    thread_name
+-                )
+-            } else {
+-                format!("Thread {} \"{}\"", stack.format_threadid(), thread_name)
++
++        let formatted_thread_name = match stack.thread_name.as_ref().filter(|name| !name.is_empty()) {
++            Some(thread_name) => {
++                if subprocesses {
++                    format!(
++                        "Process {} Thread {} \"{}\"",
++                        stack.pid,
++                        stack.format_threadid(),
++                        thread_name
++                    )
++                } else {
++                    format!("Thread {} \"{}\"", stack.format_threadid(), thread_name)
++                }
++            }
++            None => {
++                if subprocesses {
++                    format!("Process {} Thread {}", stack.pid, stack.format_threadid())
++                } else {
++                    format!("Thread {}", stack.format_threadid())
++                }
+             }
+-        });
++        };
++
++        let has_python_thread_name = stack
++            .thread_name
++            .as_ref()
++            .map(|name| !name.is_empty())
++            .unwrap_or(false);
++
++        self.thread_name_map
++            .entry(key)
++            .and_modify(|old_name| {
++                // The first samples may be collected before Python thread names are ready.
++                // Replace the temporary thread-id-only label once a Python thread name is known.
++                if has_python_thread_name && !old_name.contains('"') {
++                    *old_name = formatted_thread_name.clone();
++                }
++            })
++            .or_insert(formatted_thread_name);
+ 
+         Ok(())
+     }
+
